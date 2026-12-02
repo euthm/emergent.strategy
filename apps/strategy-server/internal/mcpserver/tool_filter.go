@@ -27,6 +27,8 @@ package mcpserver
 import (
 	"context"
 	"log/slog"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -290,10 +292,64 @@ var CategoryOrder = []string{
 type toolFilterState struct {
 	mu         sync.RWMutex
 	categories map[string]map[string]bool // sessionID → set of active categories
+	defaults   map[string]bool            // categories a session starts with; always includes core
 }
 
+// DefaultToolCategoriesEnv names the environment variable that sets which
+// categories a new session starts with, as a comma-separated list of category
+// names, or "all". Unset or empty keeps the historical default: core only.
+//
+// Why: an MCP gateway that syncs the tool list once with its own session (for
+// example a Cloudflare MCP server portal) only ever sees what a fresh session
+// sees, and only proxies those tools. With core-only defaults such a gateway
+// never exposes authoring or admin tools to its users, whatever they pass to
+// set_tool_filter. Deployments behind such a gateway set this to "all".
+//
+// Like the filter itself, this shapes tools/list only. It grants nothing:
+// access is still enforced by the auth middleware and the write gate.
+const DefaultToolCategoriesEnv = "MCP_DEFAULT_TOOL_CATEGORIES"
+
 func newToolFilterState() *toolFilterState {
-	return &toolFilterState{categories: make(map[string]map[string]bool)}
+	return &toolFilterState{
+		categories: make(map[string]map[string]bool),
+		defaults:   parseDefaultCategories(os.Getenv(DefaultToolCategoriesEnv)),
+	}
+}
+
+// parseDefaultCategories turns the env value into a category set. Unknown
+// names are logged and skipped rather than failing startup; core is always in.
+func parseDefaultCategories(raw string) map[string]bool {
+	out := map[string]bool{CategoryCore: true}
+	known := make(map[string]bool, len(CategoryOrder))
+	for _, c := range CategoryOrder {
+		known[c] = true
+	}
+	for _, name := range strings.Split(raw, ",") {
+		name = strings.TrimSpace(strings.ToLower(name))
+		switch {
+		case name == "":
+			continue
+		case name == "all":
+			for _, c := range CategoryOrder {
+				out[c] = true
+			}
+		case known[name]:
+			out[name] = true
+		default:
+			slog.Warn("ignoring unknown tool category in "+DefaultToolCategoriesEnv, "category", name)
+		}
+	}
+	return out
+}
+
+// defaultsCopy returns a fresh copy of the default set. Callers must hold s.mu.
+func (s *toolFilterState) defaultsCopy() map[string]bool {
+	m := make(map[string]bool, len(s.defaults)+1)
+	for c := range s.defaults {
+		m[c] = true
+	}
+	m[CategoryCore] = true
+	return m
 }
 
 // setCategories replaces the active categories for a session.
@@ -316,7 +372,7 @@ func (s *toolFilterState) activate(sessionID, category string) bool {
 	defer s.mu.Unlock()
 	m := s.categories[sessionID]
 	if m == nil {
-		m = map[string]bool{CategoryCore: true}
+		m = s.defaultsCopy()
 		s.categories[sessionID] = m
 	}
 	if m[category] {
@@ -342,7 +398,10 @@ func (s *toolFilterState) activeCategories(sessionID string) map[string]bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	stored := s.categories[sessionID]
+	stored, ok := s.categories[sessionID]
+	if !ok {
+		return s.defaultsCopy()
+	}
 	out := make(map[string]bool, len(stored)+1)
 	for c := range stored {
 		out[c] = true
